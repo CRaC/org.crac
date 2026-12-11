@@ -42,12 +42,19 @@ class ResourceWrapper extends WeakReference<Resource> implements InvocationHandl
     // (latter is called regardless of beforeCheckpoint result).
     private Resource strongRef;
 
+    // Context class loader of the thread that registered the resource. The JDK notifies every resource on the thread
+    // that requested the checkpoint, so threads a callback starts (e.g. the event loops of a server restarted in
+    // afterRestore) would otherwise inherit that thread's class loader rather than the application's one.
+    // Weak, so that a registration does not keep the class loader reachable.
+    private final WeakReference<ClassLoader> contextClassLoader;
+
     void setProxy(Object proxy) {
         this.proxy = proxy;
     }
 
     ResourceWrapper(Resource referent) {
         super(referent);
+        contextClassLoader = new WeakReference<>(Thread.currentThread().getContextClassLoader());
         weakMap.put(referent, this);
         strongRef = null;
     }
@@ -76,7 +83,12 @@ class ResourceWrapper extends WeakReference<Resource> implements InvocationHandl
         Resource r = get();
         strongRef = r;
         if (r != null) {
-            r.beforeCheckpoint(GlobalContextWrapper.instance);
+            ClassLoader previous = enterContextClassLoader();
+            try {
+                r.beforeCheckpoint(GlobalContextWrapper.instance);
+            } finally {
+                Thread.currentThread().setContextClassLoader(previous);
+            }
         }
     }
 
@@ -84,8 +96,24 @@ class ResourceWrapper extends WeakReference<Resource> implements InvocationHandl
         Resource r = get();
         strongRef = null;
         if (r != null) {
-            r.afterRestore(GlobalContextWrapper.instance);
+            ClassLoader previous = enterContextClassLoader();
+            try {
+                r.afterRestore(GlobalContextWrapper.instance);
+            } finally {
+                Thread.currentThread().setContextClassLoader(previous);
+            }
         }
+    }
+
+    // sets the registering thread's context class loader, if still reachable; returns the current one
+    private ClassLoader enterContextClassLoader() {
+        Thread thread = Thread.currentThread();
+        ClassLoader previous = thread.getContextClassLoader();
+        ClassLoader registering = contextClassLoader.get();
+        if (registering != null) {
+            thread.setContextClassLoader(registering);
+        }
+        return previous;
     }
 
     @Override
